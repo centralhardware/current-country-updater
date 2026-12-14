@@ -15,7 +15,7 @@ dependencies {
     implementation("com.clickhouse:clickhouse-http-client:$clickhouseVersion")
     api("com.github.seratch:kotliquery:1.9.1")
     implementation("org.flywaydb:flyway-core:13.13.0")
-    implementation("org.flywaydb:flyway-database-clickhouse:10.26.3")
+    implementation("org.flywaydb:flyway-database-clickhouse:10.26.5")
 
     api("io.ktor:ktor-server-core:$ktorVersion")
     implementation("io.ktor:ktor-client-core:$ktorVersion")

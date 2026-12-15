@@ -8,7 +8,7 @@ val ktorVersion = "3.6.2"
 
 dependencies {
     implementation(project(":ingest"))
-    implementation("com.github.centralhardware:ktgbotapi-commons:6018de0c")
+    implementation("com.github.centralhardware:ktgbotapi-commons:3c0232c")
 
     implementation("dev.inmo:krontab:3.2.0")
 

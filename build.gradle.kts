@@ -13,6 +13,10 @@ subprojects {
 
     repositories {
         mavenCentral()
+        exclusiveContent {
+            forRepository { maven("https://nexus.inmo.dev/repository/maven-releases") }
+            filter { includeGroup("dev.inmo") }
+        }
         maven("https://jitpack.io")
     }
 

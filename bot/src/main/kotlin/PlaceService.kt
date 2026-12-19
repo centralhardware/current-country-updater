@@ -19,11 +19,12 @@ import java.util.concurrent.ConcurrentHashMap
 /**
  * The public place at a coordinate, from the place describer (`PLACE_URL`, a small
  * headless-claude service over OpenStreetMap data; OpenCage named places poorly).
- * Answers are cached per geohash-7 cell, empty ones too, so a cell costs one call.
+ * The post's text goes along so the describer can pick the place the post is about.
+ * Answers are cached per geohash-7 cell and post text, empty ones too.
  */
 object PlaceService {
     @Serializable
-    private data class Request(val lat: Double, val lon: Double, val acc: Int? = null)
+    private data class Request(val lat: Double, val lon: Double, val acc: Int? = null, val text: String? = null)
 
     @Serializable
     private data class Response(val place: String = "")
@@ -38,18 +39,19 @@ object PlaceService {
     }
 
     /** The place's one-line description, or null: no service, no answer, or not a public place. */
-    suspend fun describe(ghash: String, lat: Double, lon: Double, acc: Int?): String? {
+    suspend fun describe(ghash: String, lat: Double, lon: Double, acc: Int?, text: String = ""): String? {
         val base = url ?: return null
-        cache[ghash]?.let { return it.ifEmpty { null } }
+        val key = "$ghash|${text.hashCode()}"
+        cache[key]?.let { return it.ifEmpty { null } }
         val place = runCatching {
             val response = client.post("$base/place") {
                 contentType(ContentType.Application.Json)
-                setBody(Request(lat, lon, acc))
+                setBody(Request(lat, lon, acc, text.take(1000).ifBlank { null }))
             }
             check(response.status.isSuccess()) { "${response.status}: ${response.bodyAsText().take(200)}" }
             response.body<Response>().place.trim()
         }.onFailure { KSLog.warning("Place describer failed for $ghash: ${it.message}") }.getOrNull() ?: return null
-        cache[ghash] = place
+        cache[key] = place
         return place.ifEmpty { null }
     }
 }

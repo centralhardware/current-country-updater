@@ -46,7 +46,11 @@ object ChannelManager {
         onContentMessage {
             if (it.chat.id.chatId.long != channelId) return@onContentMessage
 
-            val tags = runCatching { buildLocationHashtags() }
+            // The post's own words help pick the place among several nearby ones.
+            val postText = ((it.content as? MediaGroupContent<*>)?.group
+                ?.firstNotNullOfOrNull { part -> part.content.text?.ifBlank { null } }
+                ?: (it.content as? TextedContent)?.text).orEmpty()
+            val tags = runCatching { buildLocationHashtags(postText) }
                 .onFailure { e -> KSLog.error("Failed to build hashtags for message ${it.messageId}", e) }
                 .getOrDefault("")
             if (tags.isEmpty()) return@onContentMessage
@@ -164,7 +168,7 @@ object ChannelManager {
         return location?.country?.ifEmpty { null }
     }
 
-    private suspend fun buildLocationHashtags(): String {
+    private suspend fun buildLocationHashtags(postText: String): String {
         val location = DatabaseService.getLastLocation() ?: return ""
         val age = Duration.between(location.ts, Instant.now())
         if (age > STALE_AFTER) {
@@ -178,12 +182,12 @@ object ChannelManager {
         }
         val extraTags = TagManager.getActiveTags()
         val extra = if (extraTags.isNotEmpty()) " ${extraTags.joinToString(" ")}" else ""
-        val place = currentPlace(location)?.let { "📍 $it\n" }.orEmpty()
+        val place = currentPlace(location, postText)?.let { "📍 $it\n" }.orEmpty()
         return "$place#$country $city$extra"
     }
 
     /** The public place he is at right now, or null: stale ping, no named place, near home or home unknown. */
-    private suspend fun currentPlace(location: DatabaseService.Location): String? {
+    private suspend fun currentPlace(location: DatabaseService.Location, postText: String): String? {
         if (location.ghash.isEmpty() || Duration.between(location.ts, Instant.now()) > PLACE_FRESH_FOR) return null
         val homes = runCatching { DatabaseService.getSleepPlaces() }
             .onFailure { KSLog.warning("Home lookup failed, leaving the place out: ${it.message}") }
@@ -193,7 +197,7 @@ object ChannelManager {
         val lat = location.latitude.toDouble()
         val lon = location.longitude.toDouble()
         if (homes.any { (hLat, hLon) -> distanceMeters(hLat, hLon, lat, lon) < HOME_RADIUS_METERS }) return null
-        return PlaceService.describe(location.ghash, lat, lon, location.acc)
+        return PlaceService.describe(location.ghash, lat, lon, location.acc, postText)
     }
 }
 

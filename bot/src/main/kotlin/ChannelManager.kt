@@ -6,6 +6,7 @@ import dev.inmo.tgbotapi.extensions.api.chat.get.getChat
 import dev.inmo.tgbotapi.extensions.api.chat.modify.setChatTitle
 import dev.inmo.tgbotapi.extensions.api.edit.caption.editMessageCaption
 import dev.inmo.tgbotapi.extensions.api.edit.text.editMessageText
+import dev.inmo.tgbotapi.extensions.api.files.downloadFile
 import dev.inmo.tgbotapi.extensions.behaviour_builder.BehaviourContext
 import dev.inmo.tgbotapi.extensions.behaviour_builder.triggers_handling.onContentMessage
 import dev.inmo.tgbotapi.extensions.utils.asChannelChat
@@ -13,6 +14,8 @@ import dev.inmo.tgbotapi.extensions.utils.extensions.raw.caption_entities
 import dev.inmo.tgbotapi.extensions.utils.extensions.raw.entities
 import dev.inmo.tgbotapi.requests.edit.text.EditChatMessageRichText
 import dev.inmo.tgbotapi.types.message.content.MediaGroupContent
+import dev.inmo.tgbotapi.types.message.content.MessageContent
+import dev.inmo.tgbotapi.types.message.content.PhotoContent
 import dev.inmo.tgbotapi.types.message.content.RichMessageContent
 import dev.inmo.tgbotapi.types.message.content.TextContent
 import dev.inmo.tgbotapi.types.message.content.TextedContent
@@ -24,6 +27,7 @@ import dev.inmo.tgbotapi.utils.buildEntities
 import dev.inmo.tgbotapi.utils.regular
 import java.time.Duration
 import java.time.Instant
+import java.util.Base64
 
 object ChannelManager {
 
@@ -50,7 +54,9 @@ object ChannelManager {
             val postText = ((it.content as? MediaGroupContent<*>)?.group
                 ?.firstNotNullOfOrNull { part -> part.content.text?.ifBlank { null } }
                 ?: (it.content as? TextedContent)?.text).orEmpty()
-            val tags = runCatching { buildLocationHashtags(postText) }
+            // So do its photos: a cinema screen or a plate of food says which venue it is.
+            val photos = postPhotos(it.content)
+            val tags = runCatching { buildLocationHashtags(postText, photos) }
                 .onFailure { e -> KSLog.error("Failed to build hashtags for message ${it.messageId}", e) }
                 .getOrDefault("")
             if (tags.isEmpty()) return@onContentMessage
@@ -124,6 +130,18 @@ object ChannelManager {
         }
     }
 
+    /** The post's photos (up to three, ~1280 px JPEG, base64), downloaded only when asked for; null without photos. */
+    private fun BehaviourContext.postPhotos(content: MessageContent): (suspend () -> List<String>)? {
+        val parts = (content as? MediaGroupContent<*>)?.group?.map { part -> part.content } ?: listOf(content)
+        val photos = parts.filterIsInstance<PhotoContent>().take(3).ifEmpty { return null }
+        return { photos.mapNotNull { photo ->
+            val size = photo.mediaCollection.lastOrNull { s -> s.width <= 1280 && s.height <= 1280 } ?: photo.media
+            runCatching { Base64.getEncoder().encodeToString(downloadFile(size)) }
+                .onFailure { e -> KSLog.warning("Photo download failed: ${e.message}") }
+                .getOrNull()
+        } }
+    }
+
     private fun escapeHtml(text: String) =
         text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
 
@@ -168,7 +186,7 @@ object ChannelManager {
         return location?.country?.ifEmpty { null }
     }
 
-    private suspend fun buildLocationHashtags(postText: String): String {
+    private suspend fun buildLocationHashtags(postText: String, photos: (suspend () -> List<String>)?): String {
         val location = DatabaseService.getLastLocation() ?: return ""
         val age = Duration.between(location.ts, Instant.now())
         if (age > STALE_AFTER) {
@@ -182,12 +200,16 @@ object ChannelManager {
         }
         val extraTags = TagManager.getActiveTags()
         val extra = if (extraTags.isNotEmpty()) " ${extraTags.joinToString(" ")}" else ""
-        val place = currentPlace(location, postText)?.let { "📍 $it\n" }.orEmpty()
+        val place = currentPlace(location, postText, photos)?.let { "📍 $it\n" }.orEmpty()
         return "$place#$country $city$extra"
     }
 
     /** The public place he is at right now, or null: stale ping, no named place, near home or home unknown. */
-    private suspend fun currentPlace(location: DatabaseService.Location, postText: String): String? {
+    private suspend fun currentPlace(
+        location: DatabaseService.Location,
+        postText: String,
+        photos: (suspend () -> List<String>)?,
+    ): String? {
         if (location.ghash.isEmpty() || Duration.between(location.ts, Instant.now()) > PLACE_FRESH_FOR) return null
         val homes = runCatching { DatabaseService.getSleepPlaces() }
             .onFailure { KSLog.warning("Home lookup failed, leaving the place out: ${it.message}") }
@@ -197,7 +219,7 @@ object ChannelManager {
         val lat = location.latitude.toDouble()
         val lon = location.longitude.toDouble()
         if (homes.any { (hLat, hLon) -> distanceMeters(hLat, hLon, lat, lon) < HOME_RADIUS_METERS }) return null
-        return PlaceService.describe(location.ghash, lat, lon, location.acc, postText)
+        return PlaceService.describe(location.ghash, lat, lon, location.acc, postText, photos)
     }
 }
 

@@ -1,4 +1,4 @@
-# Current Country Updater
+# current-country-updater
 
 A Telegram bot that automatically updates a channel's title and adds location tags to messages based on the current country and city information.
 

@@ -97,7 +97,8 @@ docker run -e CHANEL_ID=your_channel_id \
 
 ## License
 
-This project is licensed under the MIT License - see the LICENSE file for details.
+AGPL-3.0, see [LICENSE](LICENSE).
+
 ## OwnTracks
 
 Point the OwnTracks app (HTTP mode) at `POST /pub` with the `LOCATION_USER`/`LOCATION_PASSWORD` Basic credentials. It replaces the OwnTracks Recorder: geohash-7, OpenCage reverse geocoding cached per cell in ClickHouse (`geo_cache`), time zone from OpenCage, reply `[]`, and 503 (phone retries) when geocoding or the save fails.

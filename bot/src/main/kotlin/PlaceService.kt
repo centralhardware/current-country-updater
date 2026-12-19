@@ -5,10 +5,14 @@ import io.ktor.client.call.body
 import io.ktor.client.engine.cio.CIO
 import io.ktor.client.plugins.HttpTimeout
 import io.ktor.client.plugins.contentnegotiation.ContentNegotiation
+import io.ktor.client.request.forms.formData
+import io.ktor.client.request.forms.submitFormWithBinaryData
 import io.ktor.client.request.post
 import io.ktor.client.request.setBody
 import io.ktor.client.statement.bodyAsText
 import io.ktor.http.ContentType
+import io.ktor.http.Headers
+import io.ktor.http.HttpHeaders
 import io.ktor.http.contentType
 import io.ktor.http.isSuccess
 import io.ktor.serialization.kotlinx.json.json
@@ -24,7 +28,7 @@ import java.util.concurrent.ConcurrentHashMap
  */
 object PlaceService {
     @Serializable
-    private data class Request(val lat: Double, val lon: Double, val acc: Int? = null, val text: String? = null, val images: List<String>? = null)
+    private data class Request(val lat: Double, val lon: Double, val acc: Int? = null, val text: String? = null)
 
     @Serializable
     private data class Response(val place: String = "")
@@ -39,15 +43,32 @@ object PlaceService {
     }
 
     /** The place's one-line description, or null: no service, no answer, or not a public place. */
-    suspend fun describe(ghash: String, lat: Double, lon: Double, acc: Int?, text: String = "", photos: (suspend () -> List<String>)? = null): String? {
+    suspend fun describe(ghash: String, lat: Double, lon: Double, acc: Int?, text: String = "", photos: (suspend () -> List<ByteArray>)? = null): String? {
         val base = url ?: return null
         val key = "$ghash|${text.hashCode()}"
         if (photos == null) cache[key]?.let { return it.ifEmpty { null } }
         val place = runCatching {
-            val images = photos?.invoke()?.ifEmpty { null }
-            val response = client.post("$base/place") {
-                contentType(ContentType.Application.Json)
-                setBody(Request(lat, lon, acc, text.take(1000).ifBlank { null }, images))
+            val images = photos?.invoke().orEmpty()
+            val postText = text.take(1000)
+            // Photos go as multipart files; without them a plain JSON body is enough.
+            val response = if (images.isEmpty()) {
+                client.post("$base/place") {
+                    contentType(ContentType.Application.Json)
+                    setBody(Request(lat, lon, acc, postText.ifBlank { null }))
+                }
+            } else {
+                client.submitFormWithBinaryData("$base/place", formData {
+                    append("lat", lat.toString())
+                    append("lon", lon.toString())
+                    acc?.let { append("acc", it.toString()) }
+                    if (postText.isNotBlank()) append("text", postText)
+                    images.forEachIndexed { i, bytes ->
+                        append("image", bytes, Headers.build {
+                            append(HttpHeaders.ContentType, "image/jpeg")
+                            append(HttpHeaders.ContentDisposition, "filename=\"photo$i.jpg\"")
+                        })
+                    }
+                })
             }
             check(response.status.isSuccess()) { "${response.status}: ${response.bodyAsText().take(200)}" }
             response.body<Response>().place.trim()

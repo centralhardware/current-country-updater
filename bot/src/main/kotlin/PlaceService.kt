@@ -51,6 +51,16 @@ object PlaceService {
     @Serializable
     private data class Response(val place: String = "")
 
+    /** A place the post names: [text] as written there, [query] for a map search. */
+    @Serializable
+    data class Mention(val text: String, val query: String)
+
+    @Serializable
+    private data class MentionsRequest(val text: String, val locality: String? = null, val country: String? = null)
+
+    @Serializable
+    private data class MentionsResponse(val mentions: List<Mention> = emptyList())
+
     private val url: String? = System.getenv("PLACE_URL")?.trimEnd('/')?.ifBlank { null }
     private val cache = ConcurrentHashMap<String, String>()
 
@@ -58,6 +68,20 @@ object PlaceService {
         install(HttpTimeout) { connectTimeoutMillis = 5_000; requestTimeoutMillis = 70_000 }
         install(ContentNegotiation) { json(Json { ignoreUnknownKeys = true }) }
         expectSuccess = false
+    }
+
+    /** The places the post's own words name; empty when there is no service or anything fails. */
+    suspend fun mentions(text: String, locality: String, country: String): List<Mention> {
+        val base = url ?: return emptyList()
+        if (text.isBlank()) return emptyList()
+        return runCatching {
+            val response = client.post("$base/mentions") {
+                contentType(ContentType.Application.Json)
+                setBody(MentionsRequest(text, locality.ifBlank { null }, country.ifBlank { null }))
+            }
+            check(response.status.isSuccess()) { "${response.status}: ${response.bodyAsText().take(200)}" }
+            response.body<MentionsResponse>().mentions
+        }.onFailure { KSLog.warning("Place mentions failed: ${it.message}") }.getOrDefault(emptyList())
     }
 
     /** The place's one-line description, or null: no service, no answer, or not a public place. */

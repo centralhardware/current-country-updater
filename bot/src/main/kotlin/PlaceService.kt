@@ -16,7 +16,9 @@ import io.ktor.http.HttpHeaders
 import io.ktor.http.contentType
 import io.ktor.http.isSuccess
 import io.ktor.serialization.kotlinx.json.json
+import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import java.util.concurrent.ConcurrentHashMap
 
@@ -24,11 +26,27 @@ import java.util.concurrent.ConcurrentHashMap
  * The public place at a coordinate, from the place describer (`PLACE_URL`, a small
  * headless-claude service over OpenStreetMap data; OpenCage named places poorly).
  * The post's text and photos go along so the describer can pick the place the post is about.
- * Answers are cached per geohash-7 cell and post text, empty ones too; posts with photos skip the cache.
+ * So do the last posts and the places they got: a series of posts usually comes from one venue.
+ * Answers are cached per geohash-7 cell, post text and recent places, empty ones too; posts with photos skip the cache.
  */
 object PlaceService {
     @Serializable
-    private data class Request(val lat: Double, val lon: Double, val acc: Int? = null, val text: String? = null)
+    private data class Request(
+        val lat: Double,
+        val lon: Double,
+        val acc: Int? = null,
+        val text: String? = null,
+        val recent: List<RecentPost>? = null,
+    )
+
+    /** An earlier post, as seen from the new one. */
+    @Serializable
+    data class RecentPost(
+        val text: String,
+        val place: String,
+        @SerialName("minutes_ago") val minutesAgo: Long,
+        @SerialName("distance_m") val distanceM: Int,
+    )
 
     @Serializable
     private data class Response(val place: String = "")
@@ -43,9 +61,17 @@ object PlaceService {
     }
 
     /** The place's one-line description, or null: no service, no answer, or not a public place. */
-    suspend fun describe(ghash: String, lat: Double, lon: Double, acc: Int?, text: String = "", photos: (suspend () -> List<ByteArray>)? = null): String? {
+    suspend fun describe(
+        ghash: String,
+        lat: Double,
+        lon: Double,
+        acc: Int?,
+        text: String = "",
+        photos: (suspend () -> List<ByteArray>)? = null,
+        recent: List<RecentPost> = emptyList(),
+    ): String? {
         val base = url ?: return null
-        val key = "$ghash|${text.hashCode()}"
+        val key = "$ghash|${text.hashCode()}|${recent.map { it.place }}"
         if (photos == null) cache[key]?.let { return it.ifEmpty { null } }
         val place = runCatching {
             val images = photos?.invoke().orEmpty()
@@ -54,7 +80,7 @@ object PlaceService {
             val response = if (images.isEmpty()) {
                 client.post("$base/place") {
                     contentType(ContentType.Application.Json)
-                    setBody(Request(lat, lon, acc, postText.ifBlank { null }))
+                    setBody(Request(lat, lon, acc, postText.ifBlank { null }, recent.ifEmpty { null }))
                 }
             } else {
                 client.submitFormWithBinaryData("$base/place", formData {
@@ -62,6 +88,7 @@ object PlaceService {
                     append("lon", lon.toString())
                     acc?.let { append("acc", it.toString()) }
                     if (postText.isNotBlank()) append("text", postText)
+                    if (recent.isNotEmpty()) append("recent", Json.encodeToString(recent))
                     images.forEachIndexed { i, bytes ->
                         append("image", bytes, Headers.build {
                             append(HttpHeaders.ContentType, "image/jpeg")

@@ -45,6 +45,13 @@ object ChannelManager {
     // Anything this close to where he sleeps is home, whatever OpenCage calls the cell.
     private const val HOME_RADIUS_METERS = 300.0
 
+    // The last posts that got a place, a hint for the next one. In memory only: a restart just loses the hint.
+    private const val RECENT_POSTS = 2
+    private val RECENT_FOR: Duration = Duration.ofHours(3)
+    private val recentPosts = ArrayDeque<PlacedPost>()
+
+    private data class PlacedPost(val at: Instant, val lat: Double, val lon: Double, val text: String, val place: String)
+
     fun BehaviourContext.registerHashtagHandler(channelId: Long) {
         onContentMessage {
             if (it.chat.id.chatId.long != channelId) return@onContentMessage
@@ -218,7 +225,23 @@ object ChannelManager {
         val lat = location.latitude.toDouble()
         val lon = location.longitude.toDouble()
         if (homes.any { (hLat, hLon) -> distanceMeters(hLat, hLon, lat, lon) < HOME_RADIUS_METERS }) return null
-        return PlaceService.describe(location.ghash, lat, lon, location.acc, postText, photos)
+        val now = Instant.now()
+        val recent = synchronized(recentPosts) { recentPosts.toList() }
+            .filter { Duration.between(it.at, now) <= RECENT_FOR }
+            .map {
+                PlaceService.RecentPost(
+                    text = it.text,
+                    place = it.place,
+                    minutesAgo = Duration.between(it.at, now).toMinutes(),
+                    distanceM = distanceMeters(it.lat, it.lon, lat, lon).toInt(),
+                )
+            }
+        val place = PlaceService.describe(location.ghash, lat, lon, location.acc, postText, photos, recent) ?: return null
+        synchronized(recentPosts) {
+            recentPosts.addLast(PlacedPost(now, lat, lon, postText.take(300), place))
+            while (recentPosts.size > RECENT_POSTS) recentPosts.removeFirst()
+        }
+        return place
     }
 }
 

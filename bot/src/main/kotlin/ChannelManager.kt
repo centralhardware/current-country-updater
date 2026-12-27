@@ -9,11 +9,12 @@ import dev.inmo.tgbotapi.extensions.api.edit.text.editMessageText
 import dev.inmo.tgbotapi.extensions.api.files.downloadFile
 import dev.inmo.tgbotapi.extensions.behaviour_builder.BehaviourContext
 import dev.inmo.tgbotapi.extensions.behaviour_builder.triggers_handling.onContentMessage
+import dev.inmo.tgbotapi.extensions.behaviour_builder.triggers_handling.onEditedContentMessage
 import dev.inmo.tgbotapi.extensions.utils.asChannelChat
-import dev.inmo.tgbotapi.extensions.utils.extensions.raw.caption_entities
-import dev.inmo.tgbotapi.extensions.utils.extensions.raw.entities
 import dev.inmo.tgbotapi.requests.edit.text.EditChatMessageRichText
+import dev.inmo.tgbotapi.types.IdChatIdentifier
 import dev.inmo.tgbotapi.types.LinkPreviewOptions
+import dev.inmo.tgbotapi.types.MessageId
 import dev.inmo.tgbotapi.types.message.content.MediaGroupContent
 import dev.inmo.tgbotapi.types.message.content.MessageContent
 import dev.inmo.tgbotapi.types.message.content.PhotoContent
@@ -22,6 +23,7 @@ import dev.inmo.tgbotapi.types.message.content.TextContent
 import dev.inmo.tgbotapi.types.message.content.TextedContent
 import dev.inmo.tgbotapi.types.message.content.TextedMediaContent
 import dev.inmo.tgbotapi.types.message.textsources.MultilevelTextSource
+import dev.inmo.tgbotapi.types.message.textsources.RegularTextSource
 import dev.inmo.tgbotapi.types.message.textsources.TextLinkTextSource
 import dev.inmo.tgbotapi.types.message.textsources.TextSource
 import dev.inmo.tgbotapi.types.message.textsources.URLTextSource
@@ -31,6 +33,9 @@ import dev.inmo.tgbotapi.types.toChatId
 import dev.inmo.tgbotapi.utils.buildEntities
 import dev.inmo.tgbotapi.utils.link
 import dev.inmo.tgbotapi.utils.regular
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.sync.withLock
 import java.net.URLEncoder
 import java.time.Duration
 import java.time.Instant
@@ -60,6 +65,8 @@ object ChannelManager {
     private data class PlacedPost(val at: Instant, val lat: Double, val lon: Double, val text: String, val place: String)
 
     fun BehaviourContext.registerHashtagHandler(channelId: Long) {
+        val posts = PostStates()
+
         onContentMessage {
             if (it.chat.id.chatId.long != channelId) return@onContentMessage
 
@@ -69,83 +76,139 @@ object ChannelManager {
                 ?: (it.content as? TextedContent)?.text).orEmpty()
             // So do its photos: a cinema screen or a plate of food says which venue it is.
             val photos = postPhotos(it.content)
-            val tags = runCatching { buildLocationHashtags(postText, photos) }
-                .onFailure { e -> KSLog.error("Failed to build hashtags for message ${it.messageId}", e) }
-                .getOrNull() ?: return@onContentMessage
 
-            val limit = when (it.content) {
-                is TextedMediaContent, is MediaGroupContent<*> -> CAPTION_LIMIT
-                is TextContent -> TEXT_LIMIT
-                else -> null
-            }
             // In an album the hashtags go to the item that shows the caption: Telegram lays
             // per-item captions over the album, so tagging the first photo hides them when
             // another photo carries the text.
             val target = (it.content as? MediaGroupContent<*>)?.group?.let { group ->
                 group.lastOrNull { part -> !part.content.text.isNullOrEmpty() } ?: group.first()
             }
-            val length = (target?.content ?: it.content as? TextedContent)?.text?.length ?: 0
-            // A post without a caption gets the tags alone: a caption that starts with blank lines
-            // is what Telegram trims, and the edit came back empty.
-            val separator = if (length == 0) "" else "\n\n"
-            val hashtags = tags.entities(separator)
-            // A link's address is not counted, only the text it shows.
-            val total = length + separator.length + tags.text.length
-            if (limit != null && total > limit) {
-                KSLog.warning("Skipping hashtags: $total chars would exceed the $limit limit")
-                return@onContentMessage
-            }
+            val targetId = target?.sourceMessage?.messageId ?: it.messageId
+            val original: MessageContent = target?.content ?: it.content
+            val state = posts.get(targetId)
 
-            runCatching {
-                when (it.content) {
-                    // Photo, video, GIF, document, audio, voice -- anything that carries a caption
-                    is MediaGroupContent<*> -> {
-                        editMessageCaption(
-                            chatId = it.chat.id,
-                            messageId = target!!.sourceMessage.messageId,
-                            entities = target.content.textSources + hashtags
-                        )
-                    }
-                    is TextedMediaContent -> {
-                        val msgSources = it.caption_entities ?: emptyList()
-                        editMessageCaption(
-                            chatId = it.chat.id,
-                            messageId = it.messageId,
-                            entities = msgSources + hashtags
-                        )
-                    }
-                    is TextContent -> {
-                        val msgSources = it.entities ?: emptyList()
-                        editMessageText(
-                            chatId = it.chat.id,
-                            messageId = it.messageId,
-                            entities = msgSources + hashtags,
-                            // The map link must not grow a preview card; the post's own links keep theirs.
-                            linkPreviewOptions = (it.content as TextContent).linkPreviewOptions
-                                ?: LinkPreviewOptions.Disabled.takeIf { _ -> !msgSources.hasLink() }
-                        )
-                    }
-                    // Rich (Bot API 10.1) posts have no entities: re-send their blocks as rich HTML
-                    // with the hashtags as one more paragraph; Telegram links the #tags itself.
-                    is RichMessageContent -> {
-                        val rich = (it.content as RichMessageContent).richMessage
-                        bot.execute(
-                            EditChatMessageRichText(
-                                chatId = it.chat.id,
-                                messageId = it.messageId,
-                                richMessage = InputRichMessageHTML(
-                                    rich.html + "<p>${tags.html}</p>",
-                                    isRtl = rich.isRtl
-                                )
+            val (tags, mentions) = runCatching { lookUp(postText, photos) }
+                .onFailure { e -> KSLog.error("Failed to build hashtags for message ${it.messageId}", e) }
+                .getOrNull() ?: return@onContentMessage
+
+            // Decided by what the author wrote, before any link of ours is in the text.
+            val linkPreview = (original as? TextContent)?.let { content ->
+                content.linkPreviewOptions
+                    ?: LinkPreviewOptions.Disabled.takeIf { _ -> !content.textSources.hasLink() }
+            }
+            val chatId = it.chat.id
+            val edit: suspend (MessageContent) -> Boolean = { content ->
+                applyTags(chatId, targetId, content, tags, mentions, linkPreview)
+            }
+            // The post may have been edited during the lookup (a typo fix): build on the newest text.
+            state.mutex.withLock {
+                val content = state.latest ?: original
+                // Rich posts are not re-applied: their edits can't be told from a plain-text overwrite.
+                if (edit(content) && content !is RichMessageContent) {
+                    state.applied = PostStates.Applied(tags.hashtags, edit)
+                }
+            }
+        }
+
+        // Someone else (the proofreader) edits posts too, and may do it around our own edit.
+        onEditedContentMessage {
+            if (it.chat.id.chatId.long != channelId) return@onEditedContentMessage
+
+            val state = posts.get(it.messageId)
+            state.mutex.withLock {
+                state.latest = it.content
+                val applied = state.applied ?: return@withLock
+                val content = it.content as? TextedContent ?: return@withLock
+                val age = Duration.between(state.seenAt, Instant.now())
+                if (!shouldReapply(content.text.orEmpty(), applied.hashtags, age, state.reapplies)) return@withLock
+                state.reapplies++
+                KSLog.info("Message ${it.messageId} was edited without the hashtags, adding them again")
+                applied.edit(it.content)
+            }
+        }
+    }
+
+    /** The hashtags with the place line, and the places the text names; null when the location is unknown. */
+    private suspend fun lookUp(
+        postText: String,
+        photos: (suspend () -> List<ByteArray>)?,
+    ): Pair<LocationTags, List<PlaceService.Mention>>? {
+        val location = DatabaseService.getLastLocation() ?: return null
+        return coroutineScope {
+            // Needs no fresh ping: a post written at home may still name places.
+            val mentions = async { PlaceService.mentions(postText, location.locality, location.country) }
+            buildLocationHashtags(location, postText, photos) to mentions.await()
+        }
+    }
+
+    /** Adds the tags and links to [content], the current content of the message; true when it was edited. */
+    private suspend fun BehaviourContext.applyTags(
+        chatId: IdChatIdentifier,
+        messageId: MessageId,
+        content: MessageContent,
+        tags: LocationTags,
+        mentions: List<PlaceService.Mention>,
+        linkPreview: LinkPreviewOptions?,
+    ): Boolean {
+        val limit = when (content) {
+            is TextedMediaContent -> CAPTION_LIMIT
+            is TextContent -> TEXT_LIMIT
+            else -> null
+        }
+        val length = (content as? TextedContent)?.text?.length ?: 0
+        // A post without a caption gets the tags alone: a caption that starts with blank lines
+        // is what Telegram trims, and the edit came back empty.
+        val separator = if (length == 0) "" else "\n\n"
+        // A link's address is not counted, only the text it shows.
+        val total = length + separator.length + tags.text.length
+        if (limit != null && total > limit) {
+            KSLog.warning("Skipping hashtags: $total chars would exceed the $limit limit")
+            return false
+        }
+        fun sources(content: TextedContent) = linkMentions(content.textSources, mentions) + tags.entities(separator)
+
+        return runCatching {
+            when (content) {
+                // Photo, video, GIF, document, audio, voice, album item -- anything that carries a caption
+                is TextedMediaContent -> {
+                    editMessageCaption(chatId = chatId, messageId = messageId, entities = sources(content))
+                    true
+                }
+                is TextContent -> {
+                    editMessageText(
+                        chatId = chatId,
+                        messageId = messageId,
+                        entities = sources(content),
+                        // The map links must not grow a preview card; the post's own links keep theirs.
+                        linkPreviewOptions = linkPreview
+                    )
+                    true
+                }
+                // Rich (Bot API 10.1) posts have no entities: re-send their blocks as rich HTML
+                // with the hashtags as one more paragraph; Telegram links the #tags itself.
+                is RichMessageContent -> {
+                    val rich = content.richMessage
+                    bot.execute(
+                        EditChatMessageRichText(
+                            chatId = chatId,
+                            messageId = messageId,
+                            richMessage = InputRichMessageHTML(
+                                rich.html + "<p>${tags.html}</p>",
+                                isRtl = rich.isRtl
                             )
                         )
-                    }
-                    // Stickers, video notes, polls, locations, dice: no text to append to
-                    else -> KSLog.info("Skipping hashtags for ${it.content::class.simpleName}")
+                    )
+                    true
                 }
-            }.onSuccess { _ -> KSLog.info("Hashtags added to message ${it.messageId}") }
-                .onFailure { e -> KSLog.error("Failed to add hashtags to message ${it.messageId}", e) }
-        }
+                // Stickers, video notes, polls, locations, dice: no text to append to
+                else -> {
+                    KSLog.info("Skipping hashtags for ${content::class.simpleName}")
+                    false
+                }
+            }
+        }.onSuccess { edited -> if (edited) KSLog.info("Hashtags added to message $messageId") }
+            .onFailure { e -> KSLog.error("Failed to add hashtags to message $messageId", e) }
+            .getOrDefault(false)
     }
 
     /** The post's photos (up to three, ~1280 px JPEG), downloaded only when asked for; null without photos. */
@@ -205,8 +268,11 @@ object ChannelManager {
         return location?.country?.ifEmpty { null }
     }
 
-    private suspend fun buildLocationHashtags(postText: String, photos: (suspend () -> List<ByteArray>)?): LocationTags? {
-        val location = DatabaseService.getLastLocation() ?: return null
+    private suspend fun buildLocationHashtags(
+        location: DatabaseService.Location,
+        postText: String,
+        photos: (suspend () -> List<ByteArray>)?,
+    ): LocationTags {
         val age = Duration.between(location.ts, Instant.now())
         if (age > STALE_AFTER) {
             KSLog.warning("Last ping is ${age.toHours()}h old; hashtags may name the wrong place")
@@ -290,9 +356,60 @@ internal data class LocationTags(val hashtags: String, val place: String? = null
  * A Google Maps search for the place by name (no API key needed). The city and country tell branches of a chain
  * apart; the ping's coordinates would only open a bare pin.
  */
-internal fun googleMapsUrl(place: String, locality: String, country: String): String {
-    val query = listOf(place, locality, country).filter { it.isNotBlank() }.joinToString(", ")
-    return "https://www.google.com/maps/search/?api=1&query=" + URLEncoder.encode(query, Charsets.UTF_8)
+internal fun googleMapsUrl(place: String, locality: String, country: String): String =
+    googleMapsSearchUrl(listOf(place, locality, country).filter { it.isNotBlank() }.joinToString(", "))
+
+/** A Google Maps search for a ready query. */
+internal fun googleMapsSearchUrl(query: String): String =
+    "https://www.google.com/maps/search/?api=1&query=" + URLEncoder.encode(query, Charsets.UTF_8)
+
+/**
+ * The same text with the first occurrence of each mentioned place turned into a map link. Only plain text is
+ * split: links, bold, hashtags and the rest stay as they are. Names match whole words, longer names first.
+ */
+internal fun linkMentions(sources: List<TextSource>, mentions: List<PlaceService.Mention>): List<TextSource> {
+    val text = sources.joinToString("") { it.source }
+    val starts = sources.runningFold(0) { offset, source -> offset + source.source.length }
+    val plain = sources.indices.filter { sources[it] is RegularTextSource }.map { starts[it] until starts[it + 1] }
+
+    // Where each link goes in the whole text, and the query it searches for.
+    val links = mutableListOf<Pair<IntRange, String>>()
+    for (mention in mentions.filter { it.text.isNotBlank() }.sortedByDescending { it.text.length }) {
+        val range = generateSequence(text.indexOf(mention.text)) { at ->
+            text.indexOf(mention.text, at + 1).takeIf { at >= 0 }
+        }
+            .takeWhile { it >= 0 }
+            .map { it until it + mention.text.length }
+            .firstOrNull { range ->
+                plain.any { range.first >= it.first && range.last <= it.last } &&
+                    links.none { (taken, _) -> range.first <= taken.last && taken.first <= range.last } &&
+                    isWholeWord(text, range)
+            } ?: continue
+        links += range to mention.query
+    }
+    if (links.isEmpty()) return sources
+    links.sortBy { it.first.first }
+
+    return sources.flatMapIndexed { i, source ->
+        val inside = links.filter { it.first.first >= starts[i] && it.first.last < starts[i + 1] }
+        if (inside.isEmpty()) return@flatMapIndexed listOf(source)
+        buildEntities {
+            var done = starts[i]
+            for ((range, query) in inside) {
+                if (range.first > done) regular(text.substring(done, range.first))
+                link(text.substring(range.first, range.last + 1), googleMapsSearchUrl(query))
+                done = range.last + 1
+            }
+            if (done < starts[i + 1]) regular(text.substring(done, starts[i + 1]))
+        }
+    }
+}
+
+/** No letter or digit runs on past either end: "Zus" is not found inside "Zusammen". */
+private fun isWholeWord(text: String, range: IntRange): Boolean {
+    fun joins(at: Int) = at > 0 && at < text.length &&
+        Character.isLetterOrDigit(text.codePointBefore(at)) && Character.isLetterOrDigit(text.codePointAt(at))
+    return !joins(range.first) && !joins(range.last + 1)
 }
 
 private fun escapeHtml(text: String) =

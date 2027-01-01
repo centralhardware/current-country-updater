@@ -12,6 +12,14 @@ class LocationTagsTest {
     }
 
     @Test
+    fun `street link opens the spot itself`() {
+        assertEquals(
+            "https://www.google.com/maps/search/?api=1&query=3.14565%2C101.71523",
+            googleMapsPointUrl(3.14565, 101.71523),
+        )
+    }
+
+    @Test
     fun `place is linked in html and escaped`() {
         val tags = LocationTags("#Montenegro #Kotor", "Café & Co", "https://example.com/?a=1&b=2")
         assertEquals(

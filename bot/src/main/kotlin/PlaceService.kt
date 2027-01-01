@@ -49,7 +49,10 @@ object PlaceService {
     )
 
     @Serializable
-    private data class Response(val place: String = "")
+    private data class Response(val place: String = "", val street: Boolean = false)
+
+    /** The line for a place; a [street] is long, so its name alone does not say where on it he is. */
+    data class Place(val name: String, val street: Boolean)
 
     /** A place the post names: [text] as written there, [query] for a map search. */
     @Serializable
@@ -62,7 +65,7 @@ object PlaceService {
     private data class MentionsResponse(val mentions: List<Mention> = emptyList())
 
     private val url: String? = System.getenv("PLACE_URL")?.trimEnd('/')?.ifBlank { null }
-    private val cache = ConcurrentHashMap<String, String>()
+    private val cache = ConcurrentHashMap<String, Place>()
 
     private val client = HttpClient(CIO) {
         install(HttpTimeout) { connectTimeoutMillis = 5_000; requestTimeoutMillis = 70_000 }
@@ -93,10 +96,10 @@ object PlaceService {
         text: String = "",
         photos: (suspend () -> List<ByteArray>)? = null,
         recent: List<RecentPost> = emptyList(),
-    ): String? {
+    ): Place? {
         val base = url ?: return null
         val key = "$ghash|${text.hashCode()}|${recent.map { it.place }}"
-        if (photos == null) cache[key]?.let { return it.ifEmpty { null } }
+        if (photos == null) cache[key]?.let { return it.takeIf { p -> p.name.isNotEmpty() } }
         val place = runCatching {
             val images = photos?.invoke().orEmpty()
             val postText = text.take(1000)
@@ -122,9 +125,9 @@ object PlaceService {
                 })
             }
             check(response.status.isSuccess()) { "${response.status}: ${response.bodyAsText().take(200)}" }
-            response.body<Response>().place.trim()
+            response.body<Response>().let { Place(it.place.trim(), it.street) }
         }.onFailure { KSLog.warning("Place describer failed for $ghash: ${it.message}") }.getOrNull() ?: return null
         if (photos == null) cache[key] = place
-        return place.ifEmpty { null }
+        return place.takeIf { it.name.isNotEmpty() }
     }
 }

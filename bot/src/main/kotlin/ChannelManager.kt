@@ -288,8 +288,11 @@ object ChannelManager {
         val place = currentPlace(location, postText, photos)
         return LocationTags(
             hashtags = "#$country $city$extra",
-            place = place,
-            mapUrl = place?.let { googleMapsUrl(it, location.locality, location.country) },
+            place = place?.name,
+            mapUrl = place?.let {
+                if (it.street) googleMapsPointUrl(location.latitude.toDouble(), location.longitude.toDouble())
+                else googleMapsUrl(it.name, location.locality, location.country)
+            },
         )
     }
 
@@ -298,7 +301,7 @@ object ChannelManager {
         location: DatabaseService.Location,
         postText: String,
         photos: (suspend () -> List<ByteArray>)?,
-    ): String? {
+    ): PlaceService.Place? {
         if (location.ghash.isEmpty() || Duration.between(location.ts, Instant.now()) > PLACE_FRESH_FOR) return null
         val homes = runCatching { DatabaseService.getSleepPlaces() }
             .onFailure { KSLog.warning("Home lookup failed, leaving the place out: ${it.message}") }
@@ -321,7 +324,7 @@ object ChannelManager {
             }
         val place = PlaceService.describe(location.ghash, lat, lon, location.acc, postText, photos, recent) ?: return null
         synchronized(recentPosts) {
-            recentPosts.addLast(PlacedPost(now, lat, lon, postText.take(300), place))
+            recentPosts.addLast(PlacedPost(now, lat, lon, postText.take(300), place.name))
             while (recentPosts.size > RECENT_POSTS) recentPosts.removeFirst()
         }
         return place
@@ -354,10 +357,13 @@ internal data class LocationTags(val hashtags: String, val place: String? = null
 
 /**
  * A Google Maps search for the place by name (no API key needed). The city and country tell branches of a chain
- * apart; the ping's coordinates would only open a bare pin.
+ * apart; the ping's coordinates would only open a bare pin. A street gets that pin: see [googleMapsPointUrl].
  */
 internal fun googleMapsUrl(place: String, locality: String, country: String): String =
     googleMapsSearchUrl(listOf(place, locality, country).filter { it.isNotBlank() }.joinToString(", "))
+
+/** A Google Maps pin at the spot, for a street: a search by name opens some other point along it. */
+internal fun googleMapsPointUrl(lat: Double, lon: Double): String = googleMapsSearchUrl("$lat,$lon")
 
 /** A Google Maps search for a ready query. */
 internal fun googleMapsSearchUrl(query: String): String =
